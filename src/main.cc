@@ -24,6 +24,7 @@
 #include <chrono>
 #include <unistd.h>
 #include <fcntl.h>
+#include <cstring>
 #define _BASETSD_H
 
 #include "opencv2/core/core.hpp"
@@ -47,9 +48,14 @@ int main(int argc, char **argv)
   char *model_name = NULL;
   if (argc < 2)
   {
-    printf("Usage: %s <rknn model> [video_path] [output_path]\n", argv[0]);
-    printf("  双摄: video_path 用逗号分隔；双路 RTSP: output_path 写两个地址逗号分隔\n");
-    printf("  例: %s model.rknn /dev/video0,/dev/video2 rtsp://ip:8554/cam0,rtsp://ip:8554/cam1\n", argv[0]);
+    printf("Usage: %s <rknn model> [video_path] [output_path] [reid_model] [overview_url]\n", argv[0]);
+    printf("  video_path:   摄像头/RTSP URL/视频文件，逗号分隔双源\n");
+    printf("  output_path:  RTSP 推流地址（可选）\n");
+    printf("  reid_model:   Re-ID 模型路径（可选），启用 DeepSort 跟踪\n");
+    printf("  overview_url: Overview 拼接流地址（双摄时可选）\n");
+    printf("  例1: %s model.rknn /dev/video0 rtsp://ip:8554/out model/reid.rknn\n", argv[0]);
+    printf("  例2: %s model.rknn /dev/video0,/dev/video2 rtsp://a,rtsp://b model/reid.rknn rtsp://c\n", argv[0]);
+    printf("  例3: %s model.rknn rtsp://127.0.0.1:8554/cam0 rtsp://127.0.0.1:8554/out model/RK3588/osnet_x0_25_market.rknn\n", argv[0]);
     return -1;
   }
   model_name = (char *)argv[1]; // 参数一，模型所在路径
@@ -98,10 +104,20 @@ int main(int argc, char **argv)
     trim(output_path0);
     trim(output_path1);
   }
-  // 第五个参数（可选）：overview 拼接流 RTSP 地址
+  // 第四个参数（可选）：Re-ID 模型 或 Overview RTSP 地址
+  // 约定：包含 "rtsp://" → Overview 地址，否则 → Re-ID 模型路径
   std::string overview_path;
+  std::string reid_model_path;
   if (argc >= 5) {
-    overview_path = argv[4];
+    if (strstr(argv[4], "rtsp://") != nullptr) {
+      overview_path = argv[4];
+    } else {
+      reid_model_path = argv[4];
+    }
+  }
+  // 第五个参数（可选）：Overview RTSP 地址（当第四个参数是 Re-ID 时）
+  if (argc >= 6) {
+    overview_path = argv[5];
   }
 
 #ifdef USE_RTSP_MPP
@@ -126,6 +142,10 @@ int main(int argc, char **argv)
         c.open(path, cv::CAP_V4L2);
     } else {
       c.open(path, cv::CAP_FFMPEG);
+      if (c.isOpened()) {
+        // RTSP 拉流：减少缓冲以降低延迟
+        c.set(cv::CAP_PROP_BUFFERSIZE, 1);
+      }
     }
     return c;
   };
@@ -154,24 +174,44 @@ int main(int argc, char **argv)
     }
   }
 
-  int width  = (int)cap.get(cv::CAP_PROP_FRAME_WIDTH);
-  int height = (int)cap.get(cv::CAP_PROP_FRAME_HEIGHT);
-  if (width <= 0 || height <= 0) {
-    width = 1920;
-    height = 1080;
-  }
-  double input_fps = cap.get(cv::CAP_PROP_FPS);
-  if (input_fps <= 0 || input_fps > 120) input_fps = 25.0;
-  int width1 = width, height1 = height;
-  double fps1 = input_fps;
-  if (dual_cam) {
-    width1  = (int)cap1.get(cv::CAP_PROP_FRAME_WIDTH);
-    height1 = (int)cap1.get(cv::CAP_PROP_FRAME_HEIGHT);
-    if (width1 <= 0 || height1 <= 0) { width1 = 1920; height1 = 1080; }
-    fps1 = cap1.get(cv::CAP_PROP_FPS);
-    if (fps1 <= 0 || fps1 > 120) fps1 = 25.0;
-  }
+  // 声明分辨率/帧率变量（提前声明，RTSP 首帧读阶段也需要）
+  int width = 1920, height = 1080;
+  double input_fps = 25.0;
+  int width1 = 1920, height1 = 1080;
+  double fps1 = 25.0;
 
+  // 先读首帧确认 RTSP 流就绪，同时获取分辨率（cap.get() 对 RTSP 会无限阻塞）
+  // 对于本地摄像头，cap.read() 会跳过首帧，用 skip_first_frame 标记
+  bool skip_first_frame0 = false;
+  bool skip_first_frame1 = false;
+  cv::Mat first_frame, first_frame1;
+  if (cap.read(first_frame)) {
+    // RTSP/文件流：首帧已读，分辨率已知
+    width = first_frame.cols; height = first_frame.rows;
+    input_fps = 25.0;
+    skip_first_frame0 = false;  // 首帧已入 first_frame，不再读
+  } else {
+    // 本地摄像头：用 cap.get() 获取分辨率
+    width  = (int)cap.get(cv::CAP_PROP_FRAME_WIDTH);
+    height = (int)cap.get(cv::CAP_PROP_FRAME_HEIGHT);
+    if (width <= 0 || height <= 0) { width = 1920; height = 1080; }
+    input_fps = cap.get(cv::CAP_PROP_FPS);
+    if (input_fps <= 0 || input_fps > 120) input_fps = 25.0;
+    skip_first_frame0 = true;
+  }
+  if (dual_cam) {
+    if (cap1.read(first_frame1)) {
+      width1 = first_frame1.cols; height1 = first_frame1.rows; fps1 = 25.0;
+      skip_first_frame1 = false;
+    } else {
+      width1  = (int)cap1.get(cv::CAP_PROP_FRAME_WIDTH);
+      height1 = (int)cap1.get(cv::CAP_PROP_FRAME_HEIGHT);
+      if (width1 <= 0 || height1 <= 0) { width1 = 1920; height1 = 1080; }
+      fps1 = cap1.get(cv::CAP_PROP_FPS);
+      if (fps1 <= 0 || fps1 > 120) fps1 = 25.0;
+      skip_first_frame1 = true;
+    }
+  }
 #ifdef USE_RTSP_MPP
   RtspMppSender* rtsp_sender = nullptr;
   RtspMppSender* rtsp_sender1 = nullptr;
@@ -234,17 +274,13 @@ int main(int argc, char **argv)
     }
   }
 
-  // DeepSort 跟踪器初始化（第4个参数：Re-ID 模型路径；为空则不启用跟踪）
+  // DeepSort 跟踪器初始化
   DeepSort* tracker = nullptr;
-  std::string reid_model_path;
-  if (argc >= 5) {
-    reid_model_path = argv[4];
-  }
   if (!reid_model_path.empty()) {
     tracker = new DeepSort(reid_model_path, 1, 512, 6, RKNN_NPU_CORE_2);
     printf("DeepSort 跟踪器已启用 (Re-ID: %s)\n", reid_model_path.c_str());
   } else {
-    printf("DeepSort 跟踪器未启用（请通过第5个参数传入 Re-ID 模型路径）\n");
+    printf("DeepSort 跟踪器未启用（请通过第4个参数传入 Re-ID 模型路径）\n");
   }
 
   const int n = 6;
@@ -267,15 +303,36 @@ int main(int argc, char **argv)
     }
     std::future<int> slots[6];
     for (int i = 0; i < 3; i++) {
-      cv::Mat frame;
-      if (!cap.read(frame)) { printf("Cam0 无法读取初始帧\n"); return -1; }
-      frame.copyTo(rkpool[i]->ori_img);
+      if (skip_first_frame0) {
+        cv::Mat frame;
+        if (!cap.read(frame)) { printf("Cam0 无法读取初始帧\n"); return -1; }
+        frame.copyTo(rkpool[i]->ori_img);
+      } else {
+        // RTSP 首帧：i==0 用 first_frame，其余正常读
+        if (i == 0)
+          first_frame.copyTo(rkpool[i]->ori_img);
+        else {
+          cv::Mat frame;
+          if (!cap.read(frame)) { printf("Cam0 无法读取初始帧\n"); return -1; }
+          frame.copyTo(rkpool[i]->ori_img);
+        }
+      }
       slots[i] = pool.submit(&rknn_lite::interf, rkpool[i]);
     }
     for (int i = 3; i < 6; i++) {
-      cv::Mat frame;
-      if (!cap1.read(frame)) { printf("Cam1 无法读取初始帧\n"); return -1; }
-      frame.copyTo(rkpool[i]->ori_img);
+      if (skip_first_frame1) {
+        cv::Mat frame;
+        if (!cap1.read(frame)) { printf("Cam1 无法读取初始帧\n"); return -1; }
+        frame.copyTo(rkpool[i]->ori_img);
+      } else {
+        if (i == 3)
+          first_frame1.copyTo(rkpool[i]->ori_img);
+        else {
+          cv::Mat frame;
+          if (!cap1.read(frame)) { printf("Cam1 无法读取初始帧\n"); return -1; }
+          frame.copyTo(rkpool[i]->ori_img);
+        }
+      }
       slots[i] = pool.submit(&rknn_lite::interf, rkpool[i]);
     }
     int frames0 = 3, frames1 = 3;
@@ -358,11 +415,16 @@ dual_done:
       rknn_lite *ptr = new rknn_lite(model_name, i % 3, tracker);
       rkpool.push_back(ptr);
       cv::Mat frame;
-      if (!cap.read(frame)) {
-        printf("无法从视频读取初始帧\n");
-        return -1;
+      // RTSP 首帧已读，i==0 直接复用
+      if (!skip_first_frame0 && i == 0) {
+        first_frame.copyTo(ptr->ori_img);
+      } else {
+        if (!cap.read(frame)) {
+          printf("无法从视频读取初始帧\n");
+          return -1;
+        }
+        frame.copyTo(ptr->ori_img);
       }
-      frame.copyTo(ptr->ori_img);
       futs.push(pool.submit(&rknn_lite::interf, &(*ptr)));
     }
     while (true) {

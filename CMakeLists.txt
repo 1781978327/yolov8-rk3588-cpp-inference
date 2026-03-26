@@ -39,10 +39,10 @@ find_package(OpenCV QUIET)
 if(OpenCV_FOUND)
   message(STATUS "Using system OpenCV: ${OpenCV_VERSION}")
   include_directories(${OpenCV_INCLUDE_DIRS})
-  set(OpenCV_INSTALL_LIBS "")  # 系统库不复制
+  set(OpenCV_INSTALL_LIBS "")
 else()
   set(OpenCV_PATH ${CMAKE_SOURCE_DIR}/include/3rdparty/opencv)
-  set(OpenCV_LIBS 
+  set(OpenCV_LIBS
     ${OpenCV_PATH}/lib/libopencv_core.so
     ${OpenCV_PATH}/lib/libopencv_highgui.so
     ${OpenCV_PATH}/lib/libopencv_imgproc.so
@@ -54,15 +54,14 @@ else()
   message(STATUS "Using bundled OpenCV")
 endif()
 
-#rga
+# rga
 set(RGA_PATH ${CMAKE_SOURCE_DIR}/include/3rdparty/rga/RK3588)
 set(LIB_ARCH aarch64)
 set(RGA_LIB ${RGA_PATH}/lib/Linux/${LIB_ARCH}/librga.so)
 include_directories( ${RGA_PATH}/include)
 set(CMAKE_INSTALL_RPATH "lib")
 
-# 可选：自编译带 rkmpp 的 FFmpeg，用于 YOLO 识别后 RTSP 硬件推流
-# 用法: cmake -DFFMPEG_RKMPP_ROOT=/path/to/ffmpeg-rockchip/install ..
+# optional: FFmpeg with rkmpp for RTSP hardware encoding
 if(FFMPEG_RKMPP_ROOT)
   set(FFMPEG_RKMPP_INCLUDE "${FFMPEG_RKMPP_ROOT}/include")
   set(FFMPEG_RKMPP_LIB   "${FFMPEG_RKMPP_ROOT}/lib")
@@ -75,11 +74,10 @@ if(FFMPEG_RKMPP_ROOT)
     link_directories(${FFMPEG_RKMPP_LIB})
     set(RTSP_MPP_SRCS src/rtsp_mpp_sender.cpp)
     set(RTSP_MPP_LIBS -lavformat -lavcodec -lavutil -lswscale -lswresample -lavdevice -lz -lpthread -llzma -lm rockchip_mpp)
-    # 关键：用 RPATH 让运行时能找到 libswresample.so.4 等 FFmpeg 依赖（尤其是间接依赖）
     set(RTSP_MPP_BUILD_RPATH "${FFMPEG_RKMPP_RPATH}")
     message(STATUS "RTSP+MPP: using FFmpeg at ${FFMPEG_RKMPP_ROOT}")
   else()
-    message(STATUS "FFMPEG_RKMPP_ROOT 下未找到 avcodec.h，跳过 RTSP+MPP")
+    message(STATUS "FFMPEG_RKMPP_ROOT not found, RTSP+MPP disabled")
   endif()
 endif()
 if(NOT RTSP_MPP_SRCS)
@@ -91,13 +89,14 @@ endif()
 # deepsort
 add_subdirectory(deepsort)
 
-# rknn_yolov8_demo
+# common include dirs
 include_directories(
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}
     ${EIGEN3_INCLUDE_DIR}
 )
 
+# ---- rknn_yolov8_demo: YOLOv8 detection + DeepSort tracking ----
 add_executable(rknn_yolov8_demo
         src/main.cc
         src/postprocess.cc
@@ -113,37 +112,48 @@ target_link_libraries(rknn_yolov8_demo
   ${RTSP_MPP_LIBS}
 )
 
-if(RTSP_MPP_BUILD_RPATH)
-  # 用 BUILD_RPATH / INSTALL_RPATH，避免把 linker flag 当作“库”传入导致 rpath 不稳定
-  set_target_properties(rknn_yolov8_demo PROPERTIES
-    # 运行时优先从可执行文件同级的 lib/ 找依赖（最稳），再回退到 FFMPEG_RKMPP_ROOT/lib
-    BUILD_RPATH "$ORIGIN/lib;${RTSP_MPP_BUILD_RPATH}"
-    INSTALL_RPATH "$ORIGIN/lib;${RTSP_MPP_BUILD_RPATH}"
-  )
-  # 关键：关闭 new dtags，让 RPATH（而不是 RUNPATH）对间接依赖也生效
-  target_link_options(rknn_yolov8_demo PRIVATE -Wl,--disable-new-dtags)
+# ---- camera_rtsp_pusher: dual-camera raw RTSP pusher ----
+add_executable(camera_rtsp_pusher
+        src/camera_rtsp_pusher.cc
+        ${RTSP_MPP_SRCS}
+)
 
-  # 把 FFmpeg 相关动态库复制到 build/lib，避免环境变量/系统库冲突导致运行时报错
-  add_custom_command(TARGET rknn_yolov8_demo POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:rknn_yolov8_demo>/lib"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      "${FFMPEG_RKMPP_LIB}/libavformat.so.60"
-      "${FFMPEG_RKMPP_LIB}/libavcodec.so.60"
-      "${FFMPEG_RKMPP_LIB}/libavutil.so.58"
-      "${FFMPEG_RKMPP_LIB}/libswscale.so.7"
-      "${FFMPEG_RKMPP_LIB}/libswresample.so.4"
-      "$<TARGET_FILE_DIR:rknn_yolov8_demo>/lib"
-    VERBATIM
-  )
+target_link_libraries(camera_rtsp_pusher
+  ${RGA_LIB}
+  ${OpenCV_LIBS}
+  ${RTSP_MPP_LIBS}
+)
+if(RTSP_MPP_BUILD_RPATH)
+  foreach(tgt rknn_yolov8_demo camera_rtsp_pusher)
+    set_target_properties(${tgt} PROPERTIES
+      BUILD_RPATH "$ORIGIN/lib;${RTSP_MPP_BUILD_RPATH}"
+      INSTALL_RPATH "$ORIGIN/lib;${RTSP_MPP_BUILD_RPATH}"
+    )
+    target_link_options(${tgt} PRIVATE -Wl,--disable-new-dtags)
+    add_custom_command(TARGET ${tgt} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${tgt}>/lib"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${FFMPEG_RKMPP_LIB}/libavformat.so.60"
+        "${FFMPEG_RKMPP_LIB}/libavcodec.so.60"
+        "${FFMPEG_RKMPP_LIB}/libavutil.so.58"
+        "${FFMPEG_RKMPP_LIB}/libswscale.so.7"
+        "${FFMPEG_RKMPP_LIB}/libswresample.so.4"
+        "$<TARGET_FILE_DIR:${tgt}>/lib"
+      VERBATIM
+    )
+  endforeach()
 endif()
 
-
-# install target and libraries
+# ---- install ----
 set(CMAKE_INSTALL_PREFIX ${CMAKE_SOURCE_DIR}/install/rknn_yolov8_demo_${CMAKE_SYSTEM_NAME})
-install(TARGETS rknn_yolov8_demo DESTINATION ./)
+install(TARGETS rknn_yolov8_demo camera_rtsp_pusher DESTINATION ./)
 install(PROGRAMS ${RKNN_RT_LIB} DESTINATION lib)
 install(PROGRAMS ${RGA_LIB} DESTINATION lib)
 if(OpenCV_INSTALL_LIBS)
   install(PROGRAMS ${OpenCV_INSTALL_LIBS} DESTINATION lib)
 endif()
 install(DIRECTORY model DESTINATION ./)
+
+# MediaMTX RTSP server (static binary)
+install(PROGRAMS ${CMAKE_SOURCE_DIR}/mediamtx_bin/mediamtx DESTINATION ./mediamtx_bin)
+install(FILES ${CMAKE_SOURCE_DIR}/mediamtx_bin/mediamtx.yml DESTINATION ./mediamtx_bin)
